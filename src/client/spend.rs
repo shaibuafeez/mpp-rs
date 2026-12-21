@@ -344,9 +344,12 @@ impl SpendingLimits {
 /// wraps pays, so the limits hold whatever the payment method.
 ///
 /// While any limit is set, it supports, advertises and selects only `charge`
-/// offers the limits allow, refuses session vouchers (prepaid or requested
-/// in a stream), and runs `authorize` once per payment: in the pay methods,
-/// not in preparation. When it pays, `max_payment` and `authorize` count the
+/// offers, refuses session vouchers (prepaid or requested in a stream), and
+/// runs `authorize` once per payment: in the pay methods, not in preparation.
+/// As mppx, `max_payment` doesn't steer which offer the wrapped provider
+/// selects: an offer it does not allow fails with the limit's error before
+/// anything is prepared or signed, rather than falling back to another offer.
+/// When it pays, `max_payment` and `authorize` count the
 /// fee the wrapped provider quotes on top of the amount
 /// ([`PaymentProvider::payment_fee`], such as a Zone withdrawal fee), and the
 /// payment fails before signing if that fee has risen by then. A payment the wrapped provider resumes
@@ -524,8 +527,10 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
         if self.limits.is_empty() {
             return self.inner.select_challenge(challenges);
         }
-        // Only offers the limits allow, in the order given, so the wrapped
-        // provider ranks the eligible ones as it would.
+        // Only charges the limits can check, in the order given, so the
+        // wrapped provider ranks them as it would. As mppx, `max_payment`
+        // doesn't steer the choice: the offer selected is refused before it
+        // is prepared or paid, not skipped for another.
         let mut requirements = Vec::new();
         let eligible = challenges
             .iter()
@@ -543,11 +548,8 @@ impl<P: PaymentProvider> PaymentProvider for LimitedProvider<P> {
                         Err(_) => return false,
                     },
                 };
-                let allowed = self.limits.check_bounds(challenge, &requirement).is_ok();
-                if allowed {
-                    requirements.push((challenge, requirement));
-                }
-                allowed
+                requirements.push((challenge, requirement));
+                true
             })
             .collect::<Vec<_>>();
         if eligible.is_empty() {
@@ -1060,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn limited_provider_offers_only_charges_its_limits_allow() {
+    fn limited_provider_offers_only_charges() {
         let limited = LimitedProvider::new(
             Recording {
                 accept: Some("tempo/session, tempo/charge;q=0.5, stripe/*;q=0.2"),
@@ -1079,20 +1081,29 @@ mod tests {
             "session",
             serde_json::json!({ "amount": "1", "currency": "USD" }),
         );
-        let over = charge("5000", "USD", "merchant");
-        let unlisted = charge("1", "EUR", "merchant");
+        let mut over = charge("5000", "USD", "merchant");
+        over.id = "over".into();
+        let mut unlisted = charge("1", "EUR", "merchant");
+        unlisted.id = "unlisted".into();
         let mut first = charge("1000", "USD", "merchant");
         first.id = "first".into();
         let mut second = charge("10", "USD", "merchant");
         second.id = "second".into();
-        let offers = [&session, &over, &unlisted, &first, &second];
+        let offers = [&session, &first, &second];
         assert_eq!(
             limited.select_challenge(&offers).map(|c| c.id.as_str()),
             Some("first")
         );
-        assert!(limited
-            .select_challenge(&[&session, &over, &unlisted])
-            .is_none());
+        assert!(limited.select_challenge(&[&session]).is_none());
+
+        // As mppx, `max_payment` doesn't steer selection: the offer the
+        // wrapped provider picks is refused when paid, not swapped for another.
+        for (offers, picked) in [([&over, &first], "over"), ([&unlisted, &first], "unlisted")] {
+            assert_eq!(
+                limited.select_challenge(&offers).map(|c| c.id.as_str()),
+                Some(picked)
+            );
+        }
 
         // Without limits the wrapper changes nothing.
         let open = LimitedProvider::new(
@@ -1151,14 +1162,14 @@ mod tests {
             SpendingLimits::new().max_payment([AssetLimit::new("tempo", "USD", 1000)]),
         );
         let offers = [
-            charge("5000", "USD", "merchant"),
             charge("1000", "USD", "merchant"),
+            charge("5000", "USD", "merchant"),
         ];
         NORMALIZED.with(|count| count.set(0));
         let selected = limited
             .select_challenge(&offers.iter().collect::<Vec<_>>())
             .unwrap();
-        assert_eq!(selected.id, offers[1].id);
+        assert!(std::ptr::eq(selected, &offers[0]));
         let prepared = limited
             .prepare_http_payment_challenge(selected, context())
             .await
@@ -1174,7 +1185,7 @@ mod tests {
 
         // Other terms are normalized and checked again.
         assert!(limited
-            .pay_with_context(&offers[0], context())
+            .pay_with_context(&offers[1], context())
             .await
             .is_err());
         assert_eq!(NORMALIZED.with(std::cell::Cell::get), offers.len() + 1);

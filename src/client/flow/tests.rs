@@ -229,10 +229,10 @@ async fn foreign_session_realm_is_refused_before_signing() {
 }
 
 impl Via {
-    async fn send(
+    async fn send<P: PaymentProvider + Clone + 'static>(
         self,
         request: reqwest::RequestBuilder,
-        provider: &TestProvider,
+        provider: &P,
         events: ClientEvents,
     ) -> Result<reqwest::Response, HttpError> {
         match self {
@@ -283,6 +283,9 @@ struct TestProvider {
     settling: Arc<AtomicU32>,
     /// Pay charges with a `zone` Credential instead of a hash.
     zone: bool,
+    /// Pay charges with a signed transaction the server broadcasts, so a
+    /// refused Credential moved no funds.
+    transaction: bool,
 }
 
 impl TestProvider {
@@ -325,6 +328,12 @@ impl PaymentProvider for TestProvider {
             return Ok(PaymentCredential::new(
                 challenge.to_echo(),
                 serde_json::json!({"type": "voucher", "channelId": "0xsession", "cumulativeAmount": "1000"}),
+            ));
+        }
+        if self.transaction {
+            return Ok(PaymentCredential::new(
+                challenge.to_echo(),
+                PaymentPayload::transaction("0xsigned"),
             ));
         }
         if self.zone {
@@ -685,6 +694,137 @@ async fn unpayable_402_after_payment_is_returned() {
         assert_eq!(response.text().await.unwrap(), "method-unsupported");
         assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
         assert_eq!(provider.rolled_back.load(Ordering::SeqCst), 1, "{via:?}");
+    }
+}
+
+/// A `WWW-Authenticate` value offering a `tempo` charge of `amount` USD,
+/// which spending limits can check.
+fn priced_offer(id: &str, amount: &str) -> String {
+    let request = Base64UrlJson::from_value(&serde_json::json!({
+        "amount": amount,
+        "currency": "USD",
+        "recipient": "merchant",
+    }))
+    .unwrap();
+    let challenge = PaymentChallenge::new(id, "127.0.0.1", "tempo", "charge", request);
+    format_www_authenticate(&challenge).unwrap()
+}
+
+/// A `402` offering [`priced_offer`].
+fn priced_charge(id: &str, amount: &str) -> axum::response::Response {
+    (
+        StatusCode::PAYMENT_REQUIRED,
+        [(WWW_AUTHENTICATE, priced_offer(id, amount))],
+    )
+        .into_response()
+}
+
+/// `provider` wrapped with a `max_payment` of 1000 USD.
+fn limited(provider: TestProvider) -> crate::client::spend::LimitedProvider<TestProvider> {
+    use crate::client::spend::{AssetLimit, LimitedProvider, SpendingLimits};
+    LimitedProvider::new(
+        provider,
+        SpendingLimits::new().max_payment([AssetLimit::new("tempo", "USD", 1000)]),
+    )
+}
+
+#[tokio::test]
+async fn offer_over_max_payment_fails_with_the_limit_error() {
+    // As mppx refuses the selected offer with `PaymentLimitExceededError`,
+    // rather than reporting that no method can pay it.
+    let app = Router::new().route("/paid", get(|| async { priced_charge("over", "1001") }));
+    let url = spawn_server(app).await;
+
+    for via in BOTH {
+        let provider = TestProvider::default();
+        let request = reqwest::Client::new().get(format!("{url}/paid"));
+        let err = via
+            .send(request, &limited(provider.clone()), ClientEvents::default())
+            .await
+            .expect_err("an offer over max_payment must not be paid");
+
+        assert!(
+            matches!(
+                &err,
+                HttpError::Payment(MppError::InvalidChallenge { id: Some(id), .. }) if id == "over"
+            ),
+            "{via:?}: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("Payment limit exceeded: amount 1001 exceeds the limit of 1000"),
+            "{via:?}: {err}"
+        );
+        // Refused before the wrapped provider prepared or signed anything.
+        assert_eq!(provider.prepared.load(Ordering::SeqCst), 0, "{via:?}");
+        assert!(provider.paid().is_empty(), "{via:?}");
+    }
+}
+
+#[tokio::test]
+async fn offer_over_max_payment_is_not_swapped_for_a_later_offer() {
+    // The case in #895: mppx selects the first offer and refuses it, so
+    // neither is paid.
+    let url = spawn_challenging_server(format!(
+        "{}, {}",
+        priced_offer("over", "1001"),
+        priced_offer("within", "1000"),
+    ))
+    .await;
+
+    for via in BOTH {
+        let provider = TestProvider::default();
+        let request = reqwest::Client::new().get(format!("{url}/paid"));
+        let err = via
+            .send(request, &limited(provider.clone()), ClientEvents::default())
+            .await
+            .expect_err("the first offer is over max_payment");
+
+        assert!(
+            matches!(
+                &err,
+                HttpError::Payment(MppError::InvalidChallenge { id: Some(id), .. }) if id == "over"
+            ),
+            "{via:?}: {err}"
+        );
+        assert_eq!(provider.prepared.load(Ordering::SeqCst), 0, "{via:?}");
+        assert!(provider.paid().is_empty(), "{via:?}");
+    }
+}
+
+#[tokio::test]
+async fn offer_over_max_payment_after_payment_fails_instead_of_returning_the_402() {
+    let app = Router::new().route(
+        "/paid",
+        get(|request: Request<Body>| async move {
+            if is_paid(&request) {
+                priced_charge("charge-2", "1001")
+            } else {
+                priced_charge("charge-1", "1000")
+            }
+        }),
+    );
+    let url = spawn_server(app).await;
+
+    for via in BOTH {
+        let provider = TestProvider {
+            transaction: true,
+            ..TestProvider::default()
+        };
+        let request = reqwest::Client::new().get(format!("{url}/paid"));
+        let err = via
+            .send(request, &limited(provider.clone()), ClientEvents::default())
+            .await
+            .expect_err("a 402 asking for more than max_payment is a refusal, not a response");
+
+        assert!(
+            err.to_string()
+                .contains("Payment limit exceeded: amount 1001 exceeds the limit of 1000"),
+            "{via:?}: {err}"
+        );
+        assert_eq!(provider.paid(), ["charge-1"], "{via:?}");
+        assert_eq!(provider.rolled_back.load(Ordering::SeqCst), 1, "{via:?}");
+        assert_eq!(provider.committed.load(Ordering::SeqCst), 0, "{via:?}");
     }
 }
 
