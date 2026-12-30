@@ -5,11 +5,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use alloy::eips::BlockId;
+use alloy::primitives::B256;
 use alloy::providers::Provider;
 use tempo_alloy::TempoNetwork;
 
-use super::chain::get_on_chain_channel;
-use super::{normalize_channel_id, SessionMethod};
+use super::chain::{get_on_chain_channel, OnChainChannel};
+use super::{normalize_channel_id, precompile, ChannelState, SessionMethod};
 use crate::protocol::traits::VerificationError;
 
 /// How long a successful escrow read covers later stream charges.
@@ -56,7 +58,8 @@ where
         self.stream_checks().remove(&channel_id);
         let id = Self::parse_channel_id(&channel_id)?;
         // Transport errors can include private RPC URLs or credentials.
-        let on_chain = get_on_chain_channel(&*self.provider, channel.escrow_contract, id)
+        let on_chain = self
+            .read_stream_escrow(&channel, id)
             .await
             .map_err(|_| VerificationError::network_error("Unable to verify stream escrow"))?;
         if on_chain.deposit == 0 {
@@ -98,6 +101,40 @@ where
         checks.retain(|_, at| now.duration_since(*at) < STREAM_CHECK_TTL);
         checks.insert(channel_id, now);
         Ok(())
+    }
+
+    /// Read a recorded channel from its escrow.
+    ///
+    /// The precompile has no `getChannel(bytes32)`: it reads a channel's state
+    /// by ID and leaves out the parties, which are the ones recorded when the
+    /// channel opened.
+    async fn read_stream_escrow(
+        &self,
+        channel: &ChannelState,
+        channel_id: B256,
+    ) -> Result<OnChainChannel, VerificationError> {
+        let escrow = channel.escrow_contract;
+        if !precompile::is_precompile(escrow) {
+            return get_on_chain_channel(&*self.provider, escrow, channel_id).await;
+        }
+        let state = precompile::get_precompile_channel_state(
+            &*self.provider,
+            escrow,
+            channel_id,
+            BlockId::latest(),
+        )
+        .await?;
+        Ok(OnChainChannel {
+            payer: channel.payer,
+            payee: channel.payee,
+            token: channel.token,
+            authorized_signer: channel.authorized_signer,
+            deposit: state.deposit.to::<u128>(),
+            settled: state.settled.to::<u128>(),
+            close_requested_at: u64::from(state.closeRequestedAt),
+            // A closed or withdrawn channel is deleted and reads back unfunded.
+            finalized: false,
+        })
     }
 
     /// [`verify_stream`](Self::verify_stream) as a hook for

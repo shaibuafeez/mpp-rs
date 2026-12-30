@@ -168,3 +168,72 @@ async fn test_verify_stream_evicts_expired_checks() {
     assert!(!checks.contains_key("0xstale"));
     assert!(checks.contains_key(&channel_id));
 }
+
+/// Queues the precompile's `getChannelState` result.
+fn push_precompile_escrow(
+    asserter: &Asserter,
+    settled: u64,
+    deposit: u64,
+    close_requested_at: u32,
+) {
+    use alloy::primitives::aliases::U96;
+    use alloy::sol_types::SolValue;
+
+    asserter.push_success(&Bytes::from(
+        (U96::from(settled), U96::from(deposit), close_requested_at).abi_encode_params(),
+    ));
+}
+
+/// A streaming method whose channel is in the TIP-1034 precompile.
+fn precompile_streaming_method(
+    asserter: Asserter,
+) -> (
+    String,
+    SessionMethod<impl Provider<TempoNetwork> + Clone + 'static>,
+) {
+    let channel_id = format!("0x{}", "ab".repeat(32));
+    let store = Arc::new(InMemoryChannelStore::new());
+    store.insert(
+        &channel_id,
+        ChannelState {
+            escrow_contract: tempo_alloy::contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS,
+            highest_voucher_amount: 1_000,
+            spent: 100,
+            ..test_channel_state(&channel_id)
+        },
+    );
+    (channel_id, mocked_session_method(store, asserter))
+}
+
+#[tokio::test]
+async fn test_verify_stream_reads_a_precompile_channel() {
+    let asserter = Asserter::new();
+    push_precompile_escrow(&asserter, 1_000, 200_000, 0);
+    let (channel_id, method) = precompile_streaming_method(asserter);
+
+    method.verify_stream(&channel_id).await.unwrap();
+    let stored = method
+        .store
+        .get_channel(&channel_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.deposit, 200_000);
+    assert_eq!(stored.settled_on_chain, 1_000);
+    assert_eq!(stored.spent, 100);
+}
+
+#[tokio::test]
+async fn test_verify_stream_rejects_a_closing_or_withdrawn_precompile_channel() {
+    for (deposit, close_requested_at, code) in [
+        (100_000, 1, ErrorCode::ChannelClosed),
+        (0, 0, ErrorCode::ChannelNotFound),
+    ] {
+        let asserter = Asserter::new();
+        push_precompile_escrow(&asserter, 0, deposit, close_requested_at);
+        let (channel_id, method) = precompile_streaming_method(asserter);
+
+        let err = method.verify_stream(&channel_id).await.unwrap_err();
+        assert_eq!(err.code, Some(code));
+    }
+}
